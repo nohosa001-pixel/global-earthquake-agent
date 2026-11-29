@@ -1,0 +1,9 @@
+{
+  "status": "SUCCESS",
+  "windows_evaluated": 101,
+  "positive_events": 48,
+  "calibrated_k": 1.255,
+  "calibrated_x0": 0.352,
+  "baseline_brier": 0.3342,
+  "calibrated_brier": 0.2473
+}
