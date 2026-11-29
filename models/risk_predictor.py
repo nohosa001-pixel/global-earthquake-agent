@@ -7,6 +7,8 @@ Physics-Informed Seismicity Risk Predictor & Early Warning Scorer
 """
 
 from typing import Dict, List, Optional
+import json
+import os
 import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta, timezone
@@ -16,8 +18,33 @@ from core.physics import SeismicityPhysics
 class SeismicityRiskPredictor:
     """통계물리 피처 융합 기반 위험도 및 대형 지진(M6.0+) 예측 엔진"""
 
-    def __init__(self, default_mc: float = 2.8):
+    def __init__(
+        self,
+        default_mc: float = 2.8,
+        logistic_k: Optional[float] = None,
+        logistic_x0: Optional[float] = None,
+        params_path: Optional[str] = None,
+    ):
         self.default_mc = default_mc
+        k_val, x0_val = 6.5, 0.50
+
+        if params_path is None:
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            candidate = os.path.join(base_dir, "data", "calibrated_params.json")
+            if os.path.exists(candidate):
+                params_path = candidate
+
+        if params_path and os.path.exists(params_path):
+            try:
+                with open(params_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                k_val = float(loaded.get("calibrated_k", k_val))
+                x0_val = float(loaded.get("calibrated_x0", x0_val))
+            except Exception:
+                pass
+
+        self.logistic_k = float(logistic_k) if logistic_k is not None else k_val
+        self.logistic_x0 = float(logistic_x0) if logistic_x0 is not None else x0_val
 
     def analyze_region(
         self, 
@@ -159,9 +186,7 @@ class SeismicityRiskPredictor:
 
         # 6. 향후 30일 이내 M6.0+ 발생 확률 추정 (로지스틱 변환 모델)
         # P(M6.0+ | risk_score) = 1 / (1 + exp(-k*(score - x0)))
-        k = 6.5
-        x0 = 0.50
-        prob_m6 = 1.0 / (1.0 + np.exp(-k * (risk_score - x0)))
+        prob_m6 = 1.0 / (1.0 + np.exp(-self.logistic_k * (risk_score - self.logistic_x0)))
         prob_m6_pct = round(float(prob_m6 * 100), 1)
 
         # 7. 경보 레벨 판정 (4단계)
@@ -290,3 +315,78 @@ class SeismicityBacktester:
             "f1_score": f1,
             "brier_score": brier_score,
         }
+
+    @staticmethod
+    def calibrate_logistic_params(
+        df_catalog: pd.DataFrame,
+        lookback_days: int = 60,
+        horizon_days: int = 30,
+        step_days: int = 10,
+        target_mag: float = 6.0,
+        save_path: Optional[str] = None,
+    ) -> Dict:
+        """
+        과거 지진 카탈로그의 롤링 윈도우(risk_score vs 실제 target_mag 발생 여부)를 기반으로
+        Brier Score(확률 예측 오차)를 최소화하는 로지스틱 파라미터 (k, x0) 교정.
+        """
+        from scipy.optimize import minimize
+
+        if df_catalog.empty or len(df_catalog) < 30:
+            return {"status": "INSUFFICIENT_DATA", "windows_evaluated": 0}
+
+        predictor = SeismicityRiskPredictor()
+        df_sorted = df_catalog.sort_index()
+        start_ts = df_sorted.index.min() + timedelta(days=lookback_days)
+        end_ts = df_sorted.index.max() - timedelta(days=horizon_days)
+        if start_ts >= end_ts:
+            return {"status": "INSUFFICIENT_TIMESPAN", "windows_evaluated": 0}
+
+        scores: List[float] = []
+        y_true: List[int] = []
+        cursor = start_ts
+        while cursor <= end_ts:
+            hist_slice = df_sorted[(df_sorted.index > cursor - timedelta(days=lookback_days)) & (df_sorted.index <= cursor)]
+            future_slice = df_sorted[(df_sorted.index > cursor) & (df_sorted.index <= cursor + timedelta(days=horizon_days))]
+            res = predictor.analyze_region(hist_slice, zone_id="calib", zone_name="Calib")
+            scores.append(float(res["risk_score"]))
+            y_true.append(int(not future_slice.empty and (future_slice["mag"] >= target_mag).any()))
+            cursor += timedelta(days=step_days)
+
+        if not scores:
+            return {"status": "NO_WINDOWS", "windows_evaluated": 0}
+
+        s_arr = np.array(scores, dtype=float)
+        y_arr = np.array(y_true, dtype=float)
+
+        def brier_fn(params):
+            k_p, x0_p = params
+            preds = 1.0 / (1.0 + np.exp(-k_p * (s_arr - x0_p)))
+            return float(np.mean((preds - y_arr) ** 2))
+
+        baseline_brier = round(brier_fn([predictor.logistic_k, predictor.logistic_x0]), 4)
+        opt = minimize(
+            brier_fn,
+            x0=np.array([predictor.logistic_k, predictor.logistic_x0]),
+            bounds=[(1.0, 15.0), (0.10, 0.95)],
+            method="L-BFGS-B",
+        )
+        cal_k = round(float(opt.x[0]), 3)
+        cal_x0 = round(float(opt.x[1]), 3)
+        cal_brier = round(float(opt.fun), 4)
+
+        payload = {
+            "status": "SUCCESS",
+            "windows_evaluated": len(scores),
+            "positive_events": int(np.sum(y_arr)),
+            "calibrated_k": cal_k,
+            "calibrated_x0": cal_x0,
+            "baseline_brier": baseline_brier,
+            "calibrated_brier": cal_brier,
+        }
+
+        if save_path:
+            os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+            with open(save_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+
+        return payload

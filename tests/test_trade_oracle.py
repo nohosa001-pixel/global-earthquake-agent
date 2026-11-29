@@ -363,3 +363,58 @@ def test_sqlite_persistence_across_restart_and_suggested_alternates(tmp_path):
     assert scan["alerts_triggered"] >= 1
     flagged_ids = [item["asset_id"] for item in scan["flagged_assets"]]
     assert "FAB-TW-TSMC" in flagged_ids
+
+
+def test_eip712_signature_verification_and_tamper_detection():
+    from core.oracle_signer import EIP712OracleSigner
+
+    oracle = TradeSeismicOracle()
+    res = oracle.assess_asset(
+        asset_id="MINE-CL-ATACAMA",
+        lat=-23.50,
+        lng=-68.25,
+        asset_type="MINE",
+        commodity="LITHIUM",
+        use_live_feed=False,
+    )
+    sig_info = res["eip712_signature"]
+    assert sig_info["standard"] == "EIP-712"
+    assert sig_info["signature"].startswith("0x")
+
+    valid_msg = EIP712OracleSigner.build_message(
+        subsystem=res["subsystem"],
+        asset_id=res["asset_id"],
+        hazard_type=res["hazard_type"],
+        severity_score=res["severity_score"],
+        trade_action=res["trade_action"],
+        force_majeure=res["force_majeure_eligible"],
+        eudr_compliant=res["eudr_compliant"],
+        payload_hash=res["oracle_proof"],
+        timestamp=res["timestamp"],
+    )
+    assert EIP712OracleSigner.verify_attestation(valid_msg, sig_info["signature"], sig_info["signer_address"]) is True
+
+    tampered = dict(valid_msg, tradeAction="CLEAR" if valid_msg["tradeAction"] != "CLEAR" else "REROUTE")
+    assert EIP712OracleSigner.verify_attestation(tampered, sig_info["signature"], sig_info["signer_address"]) is False
+
+
+def test_logistic_parameter_calibration_and_reload(tmp_path):
+    import numpy as np
+    from models.risk_predictor import SeismicityBacktester, SeismicityRiskPredictor
+
+    rng = np.random.default_rng(77)
+    mags = list(np.round(2.8 + rng.exponential(scale=1.0 / (np.log(10) * 1.0), size=200), 1))
+    mags[160] = 6.3
+    df = _make_seismic_catalog(mags, lat=-23.5, lng=-68.25, status="reviewed")
+    # Spread timestamps over ~150 days (18h intervals)
+    start_dt = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    df.index = pd.DatetimeIndex([start_dt + timedelta(hours=i * 18) for i in range(len(mags))], name="time")
+
+    params_file = str(tmp_path / "calibrated_params.json")
+    cal = SeismicityBacktester.calibrate_logistic_params(df, save_path=params_file)
+    assert cal["status"] == "SUCCESS"
+    assert cal["calibrated_brier"] <= cal["baseline_brier"]
+
+    loaded_predictor = SeismicityRiskPredictor(params_path=params_file)
+    assert loaded_predictor.logistic_k == cal["calibrated_k"]
+    assert loaded_predictor.logistic_x0 == cal["calibrated_x0"]

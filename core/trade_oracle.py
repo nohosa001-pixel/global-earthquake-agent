@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import requests
 
+from core.oracle_signer import EIP712OracleSigner
 from core.physics import SeismicityPhysics
 from core.security_gate import SeismicSecurityGate
 from core.storage import OracleStateStore
@@ -172,6 +173,7 @@ class TradeSeismicOracle:
         collector: Optional[USGSEarthquakeCollector] = None,
         predictor: Optional[SeismicityRiskPredictor] = None,
         state_store: Optional[OracleStateStore] = None,
+        signer: Optional[EIP712OracleSigner] = None,
         max_alert_history: int = 50,
         cache_ttl_seconds: int = 900,
         request_timeout_seconds: float = 1.5,
@@ -180,6 +182,7 @@ class TradeSeismicOracle:
         self.security_gate = security_gate or SeismicSecurityGate(state_store=state_store)
         self.collector = collector or USGSEarthquakeCollector()
         self.predictor = predictor or SeismicityRiskPredictor(default_mc=2.8)
+        self.signer = signer or EIP712OracleSigner()
         self.max_alert_history = max_alert_history
         self.cache_ttl_seconds = cache_ttl_seconds
         self.request_timeout_seconds = request_timeout_seconds
@@ -446,6 +449,17 @@ class TradeSeismicOracle:
         force_majeure = severity >= 75.0 and hazard_type == "SEISMIC"
         proof_payload = f"{self.SUBSYSTEM_ID}:{asset_id}:{lat:.4f}:{lng:.4f}:{hazard_type}:{severity}:{now_iso}"
         proof_hash = "0x" + hashlib.sha256(proof_payload.encode()).hexdigest()
+        eip712_sig = self.signer.sign_attestation(
+            subsystem=self.SUBSYSTEM_ID,
+            asset_id=asset_id,
+            hazard_type=hazard_type,
+            severity_score=severity,
+            trade_action=trade_action,
+            force_majeure=force_majeure,
+            eudr_compliant=eudr_compliant,
+            payload_hash=proof_hash,
+            timestamp=now_iso,
+        )
 
         suggested_alternates = (
             self._suggest_alternates(asset_id, commodity) if trade_action == "REROUTE" else []
@@ -470,6 +484,7 @@ class TradeSeismicOracle:
             "bft_verdict": bft_verdict,
             "suggested_alternates": suggested_alternates,
             "oracle_proof": proof_hash,
+            "eip712_signature": eip712_sig,
             "timestamp": now_iso,
         }
         self._dispatch_warning_alert(result)

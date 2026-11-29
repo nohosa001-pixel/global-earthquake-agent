@@ -18,6 +18,8 @@ class OracleStateStore:
 
     def __init__(self, db_path: Optional[str] = None):
         if db_path is None:
+            db_path = os.getenv("SEISMIC_ORACLE_DB_PATH")
+        if db_path is None:
             base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             data_dir = os.path.join(base_dir, "data")
             os.makedirs(data_dir, exist_ok=True)
