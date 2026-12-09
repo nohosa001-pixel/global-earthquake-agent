@@ -75,7 +75,7 @@ class USGSEarthquakeCollector:
             "format": "geojson",
             "starttime": start_time,
             "minmagnitude": min_magnitude,
-            "orderby": "time-desc",
+            "orderby": "time",
             "limit": limit
         }
         if bbox:
