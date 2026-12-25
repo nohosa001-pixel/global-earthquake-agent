@@ -13,12 +13,16 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from fastapi import FastAPI, Query, HTTPException
+import hmac
+from fastapi import Depends, FastAPI, Header, Query, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, List
+from typing import Any, Optional, Dict, List
 import pandas as pd
 import numpy as np
+
+from app.bazaar_x402 import mount_bazaar_x402_middleware
 
 from services.usgs_client import USGSEarthquakeCollector
 from core.zones import MAJOR_SEISMIC_ZONES, SpatialZoneFilter
@@ -77,18 +81,35 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Global Earthquake Physics-ML Early Warning Agent API",
-    description="Statistical Physics (b-value, Benioff Strain) & B2B Commercial Oracle API",
-    version="1.0.0",
+    description="Statistical Physics (b-value, Benioff Strain) & B2B Commercial Seismic Oracle with Coinbase x402 v2 Bazaar micropayments and Remote MCP.",
+    version="1.5.0",
     lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "WWW-Authenticate",
+        "PAYMENT-REQUIRED",
+        "PAYMENT-RESPONSE",
+        "X-Payment-Required",
+    ],
 )
+
+BAZAAR_X402_ACTIVE = mount_bazaar_x402_middleware(app)
+
+
+def verify_admin_key(x_admin_key: Optional[str] = Header(default=None, alias="X-Admin-Key")) -> None:
+    """Enforces X-Admin-Key when ADMIN_API_KEY is configured in production."""
+    expected = os.getenv("ADMIN_API_KEY", "").strip()
+    if not expected:
+        return
+    if not x_admin_key or not hmac.compare_digest(x_admin_key, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Admin-Key")
 
 # 구역 분석 결과 인메모리 TTL 캐시 (중복 연산 방지)
 _zone_bundle_cache: Dict[int, tuple] = {}
@@ -125,6 +146,7 @@ def service_root():
     }
 
 
+@app.get("/health")
 @app.get("/api/health")
 def health():
     return {
@@ -353,14 +375,14 @@ def get_trade_oracle_alerts():
     }
 
 
-@app.post("/api/trade-oracle/alerts/webhook")
+@app.post("/api/trade-oracle/alerts/webhook", dependencies=[Depends(verify_admin_key)])
 def register_trade_oracle_webhook(req: WebhookRegisterRequest):
     """Registers a webhook URL for immediate push notifications on REROUTE / HOLD_COMPLIANCE"""
     hooks = trade_oracle.register_webhook(req.url)
     return {"registered_webhooks": hooks}
 
 
-@app.post("/api/trade-oracle/monitor/scan-now")
+@app.post("/api/trade-oracle/monitor/scan-now", dependencies=[Depends(verify_admin_key)])
 def trigger_preset_scan_now(use_live_feed: bool = True):
     """Triggers an immediate proactive scan across all global trade hub presets"""
     return trade_oracle.scan_presets_for_alerts(use_live_feed=use_live_feed)
@@ -373,14 +395,14 @@ def get_security_gate_status():
     return security_gate.get_security_status()
 
 
-@app.post("/api/security-gate/trip-circuit-breaker")
+@app.post("/api/security-gate/trip-circuit-breaker", dependencies=[Depends(verify_admin_key)])
 def trip_circuit_breaker(reason: Optional[str] = "Manual Operator Emergency Kill-Switch"):
     """Emergency kill-switch to freeze automated oracle approvals"""
     security_gate.trip_circuit_breaker(reason)
     return {"status": "CIRCUIT_BREAKER_TRIPPED", "gate": security_gate.get_security_status()}
 
 
-@app.post("/api/security-gate/reset-circuit-breaker")
+@app.post("/api/security-gate/reset-circuit-breaker", dependencies=[Depends(verify_admin_key)])
 def reset_circuit_breaker():
     """Restores system to operational status after operator review"""
     security_gate.reset_circuit_breaker()
@@ -403,6 +425,371 @@ def audit_eudr_polygon(req: EudrAuditRequest):
     }
 
 
+# --- Coinbase x402 v2 Bazaar Paid Endpoints ---
+class CatBondTriggerRequest(BaseModel):
+    trigger_mag: float = Field(default=6.5, ge=4.0, le=9.5)
+    days_back: int = Field(default=60, ge=1, le=365)
+    require_reviewed: bool = True
+
+
+def _bazaar_openapi_extra(amount_usd: str) -> Dict[str, Any]:
+    return {
+        "x-payment-info": {
+            "authMode": "payment-required",
+            "protocols": [
+                {"x402": {"network": "eip155:8453", "asset": "USDC"}},
+                {"x402": {"network": "eip155:137", "asset": "USDC"}},
+                {"x402": {"network": "eip155:42161", "asset": "USDC"}},
+                {"x402": {"network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", "asset": "USDC"}},
+            ],
+            "price": {"mode": "fixed", "amount": amount_usd, "currency": "USD"},
+        }
+    }
+
+
+@app.post("/api/v1/bazaar/assess-asset", tags=["x402 Bazaar"], openapi_extra=_bazaar_openapi_extra("0.005"))
+def bazaar_assess_seismic_asset(req: TradeAssetAssessRequest):
+    """x402 v2 CDP Bazaar-discoverable USGS seismic & EUDR asset risk assessment ($0.005 USDC)."""
+    return trade_oracle.assess_asset(
+        asset_id=req.asset_id,
+        lat=req.lat,
+        lng=req.lng,
+        asset_type=req.asset_type,
+        commodity=req.commodity,
+        region_id=req.region_id,
+        polygon_id=req.polygon_id,
+        canopy_loss_pct=req.canopy_loss_pct,
+        use_live_feed=req.use_live_feed,
+    )
+
+
+@app.post("/api/v1/bazaar/assess-route", tags=["x402 Bazaar"], openapi_extra=_bazaar_openapi_extra("0.015"))
+def bazaar_assess_seismic_route(req: TradeRouteAssessRequest):
+    """x402 v2 CDP Bazaar-discoverable multi-waypoint supply chain seismic route risk ($0.015 USDC)."""
+    return trade_oracle.assess_route(
+        waypoints=[wp.model_dump() for wp in req.waypoints],
+        use_live_feed=req.use_live_feed,
+    )
+
+
+@app.post("/api/v1/bazaar/catbond-triggers", tags=["x402 Bazaar"], openapi_extra=_bazaar_openapi_extra("0.010"))
+def bazaar_catbond_triggers(req: CatBondTriggerRequest):
+    """x402 v2 CDP Bazaar-discoverable parametric earthquake cat-bond trigger oracle ($0.010 USDC)."""
+    df = collector.fetch_recent_earthquakes(min_magnitude=min(6.0, req.trigger_mag), days_back=req.days_back)
+    triggers = ParametricInsuranceOracle.evaluate_cat_bond_triggers(
+        df, trigger_mag=req.trigger_mag, require_reviewed=req.require_reviewed
+    )
+    return {
+        "oracle_type": "PARAMETRIC_CAT_BOND_EARTHQUAKE",
+        "verified_provider": "USGS Real-time Seismic Stream / Aki-Utsu Physics Agent",
+        "trigger_mag": req.trigger_mag,
+        "require_reviewed": req.require_reviewed,
+        "active_triggers_count": len(triggers),
+        "triggers": triggers,
+    }
+
+
+# --- Zero-404 AI Agent & x402 Discovery Standards ---
+def _treasury_addresses():
+    evm_pay_to = os.getenv(
+        "SERVER_WALLET_ADDRESS",
+        "0xEbA2821B8E37eb5a231c074345c991Cb1F139920",
+    )
+    solana_pay_to = (
+        os.getenv("SOLANA_WALLET_ADDRESS")
+        or os.getenv("SOLANA_SERVER_WALLET_ADDRESS")
+        or "G7doJyFj1tw2mTpApCoyeCPqA3QzyuuKwKNAZvzLErsT"
+    )
+    return evm_pay_to, solana_pay_to
+
+
+@app.get("/.well-known/x402", tags=["Standards"])
+@app.get("/.well-known/x402.json", tags=["Standards"])
+def get_x402_manifest(request: Request):
+    """Coinbase x402 discovery manifest for Global Earthquake Physics-ML & Cat-Bond Oracle."""
+    evm_pay_to, solana_pay_to = _treasury_addresses()
+    domain = request.url.hostname or "global-earthquake-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "protocol": "x402",
+        "version": "2.0.0",
+        "name": "global-earthquake-agent (Seismic Physics-ML & Cat-Bond Oracle)",
+        "description": "Real-time USGS seismic disruption, Aki-Utsu b-value & Benioff strain physics, parametric cat-bond triggers, and supply-chain seismic routing oracle.",
+        "homepage": base_url,
+        "payee": evm_pay_to,
+        "solanaTreasury": solana_pay_to,
+        "payToProof": "/.well-known/x402-payto.json",
+        "receiptDiscovery": "/.well-known/x402-receipt.json",
+        "supportedChains": [
+            {"network": "base", "chainId": 8453, "currency": "USDC", "currencyAddress": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"},
+            {"network": "polygon", "chainId": 137, "currency": "USDC", "currencyAddress": "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"},
+            {"network": "arbitrum", "chainId": 42161, "currency": "USDC", "currencyAddress": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"},
+            {"network": "solana", "chainId": 501, "currency": "SPL-USDC", "currencyAddress": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "treasury": solana_pay_to},
+        ],
+        "capabilities": {
+            "bazaarAssessAsset": {"endpoint": "/api/v1/bazaar/assess-asset", "method": "POST", "priceUsdc": "0.005"},
+            "bazaarAssessRoute": {"endpoint": "/api/v1/bazaar/assess-route", "method": "POST", "priceUsdc": "0.015"},
+            "bazaarCatBondTriggers": {"endpoint": "/api/v1/bazaar/catbond-triggers", "method": "POST", "priceUsdc": "0.010"},
+        },
+    }
+
+
+@app.get("/.well-known/x402-payto.json", tags=["Standards"])
+@app.get("/.well-known/x402-payto", tags=["Standards"], include_in_schema=False)
+def get_x402_payto_proof(request: Request):
+    """Out-of-band x402 payout address verification manifest (x402payto1)."""
+    evm_pay_to, solana_pay_to = _treasury_addresses()
+    domain = request.url.hostname or "global-earthquake-agent-7qxtp3324q-du.a.run.app"
+    solana_caip2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"
+    return {
+        "version": "x402payto1",
+        "domain": domain,
+        "service": "global-earthquake-agent",
+        "payTo": evm_pay_to,
+        "networks": ["eip155:8453", "eip155:137", "eip155:42161", solana_caip2],
+        "entries": [
+            {"network": "eip155:8453", "scheme": "exact", "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "currency": "USDC", "payTo": evm_pay_to},
+            {"network": "eip155:137", "scheme": "exact", "asset": "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", "currency": "USDC", "payTo": evm_pay_to},
+            {"network": "eip155:42161", "scheme": "exact", "asset": "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "currency": "USDC", "payTo": evm_pay_to},
+            {"network": solana_caip2, "scheme": "exact", "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "currency": "USDC", "payTo": solana_pay_to},
+        ],
+        "manifest": "/.well-known/x402.json",
+        "receiptDiscovery": "/.well-known/x402-receipt.json",
+    }
+
+
+@app.get("/.well-known/x402-receipt.json", tags=["Standards"])
+@app.get("/.well-known/x402-receipt", tags=["Standards"], include_in_schema=False)
+def get_x402_receipt_manifest(request: Request):
+    """Cryptographic x402 delivery-receipt and attestation discovery manifest."""
+    domain = request.url.hostname or "global-earthquake-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "version": "1.0.0",
+        "protocol": "x402-delivery-receipt",
+        "issuer": {
+            "id": f"did:web:{domain}",
+            "name": "Global Earthquake Physics-ML Early Warning Agent",
+            "domain": domain,
+            "url": base_url,
+        },
+        "deliveryReceipt": {
+            "supported": True,
+            "attestationFormat": "sha256-proof+usgs-reviewed",
+        },
+        "supportedEndpoints": [
+            "/api/v1/bazaar/assess-asset",
+            "/api/v1/bazaar/assess-route",
+            "/api/v1/bazaar/catbond-triggers",
+        ],
+        "payToProof": "/.well-known/x402-payto.json",
+        "x402Manifest": "/.well-known/x402.json",
+    }
+
+
+@app.get("/.well-known/agent.json", tags=["Standards"])
+@app.get("/.well-known/agent-card.json", tags=["Standards"])
+@app.get("/.well-known/agents.json", tags=["Standards"])
+def get_agent_card(request: Request):
+    """A2A Agent Card manifest for autonomous agent discovery."""
+    domain = request.url.hostname or "global-earthquake-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "name": "Global Earthquake Physics-ML Seismic Oracle",
+        "description": "Statistical Physics (Aki-Utsu b-value, Benioff Strain), parametric earthquake cat-bond triggers, and supply-chain seismic hazard oracle.",
+        "url": base_url,
+        "version": app.version,
+        "authentication": {"schemes": ["x402"]},
+        "skills": [
+            {"id": "assess_seismic_asset", "name": "Seismic Asset Risk Assessment", "endpoint": "/api/v1/bazaar/assess-asset", "price_usdc": "0.005"},
+            {"id": "assess_seismic_route", "name": "Supply Chain Seismic Route Risk", "endpoint": "/api/v1/bazaar/assess-route", "price_usdc": "0.015"},
+            {"id": "catbond_triggers", "name": "Parametric Cat-Bond Earthquake Oracle", "endpoint": "/api/v1/bazaar/catbond-triggers", "price_usdc": "0.010"},
+        ],
+    }
+
+
+@app.get("/llms.txt", response_class=PlainTextResponse, tags=["Standards"])
+@app.get("/.well-known/llms.txt", response_class=PlainTextResponse, tags=["Standards"])
+@app.get("/docs/llms.txt", response_class=PlainTextResponse, tags=["Standards"], include_in_schema=False)
+@app.get("/llms-full.txt", response_class=PlainTextResponse, tags=["Standards"], include_in_schema=False)
+@app.get("/docs/llms-full.txt", response_class=PlainTextResponse, tags=["Standards"], include_in_schema=False)
+def get_llms_txt():
+    """LLM-readable capability and x402 pricing index."""
+    return (
+        "# Global Earthquake Physics-ML & Cat-Bond Oracle (x402 v2 + MCP)\n\n"
+        "Real-time USGS seismic disruption, Aki-Utsu b-value & Benioff strain physics, "
+        "parametric cat-bond triggers, and supply-chain seismic routing oracle.\n\n"
+        "## x402 Bazaar Endpoints (Base / Polygon / Arbitrum / Solana USDC)\n"
+        "- POST /api/v1/bazaar/assess-asset ($0.005 USDC): Single fab/mine/port seismic & EUDR risk\n"
+        "- POST /api/v1/bazaar/assess-route ($0.015 USDC): Multi-waypoint supply chain seismic route risk\n"
+        "- POST /api/v1/bazaar/catbond-triggers ($0.010 USDC): Parametric earthquake cat-bond trigger oracle\n\n"
+        "## Remote MCP Server (Streamable HTTP JSON-RPC 2.0)\n"
+        "- POST /mcp (initialize, tools/list, tools/call)\n"
+        "- GET /.well-known/mcp/server-card.json\n"
+    )
+
+
+# --- Remote MCP (Model Context Protocol) Streamable HTTP JSON-RPC 2.0 ---
+MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
+    {
+        "name": "assess_seismic_asset",
+        "description": "Evaluate real-time USGS seismic disruption, Aki-Utsu b-value physics, and EUDR compliance for a trade asset (semiconductor fab, mine, port, or farm).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string"},
+                "lat": {"type": "number"},
+                "lng": {"type": "number"},
+                "asset_type": {"type": "string", "default": "PORT"},
+                "commodity": {"type": "string", "default": "GENERAL"},
+            },
+            "required": ["asset_id", "lat", "lng"],
+        },
+    },
+    {
+        "name": "assess_seismic_route",
+        "description": "Evaluate an end-to-end multi-waypoint supply chain route for seismic disruption.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "waypoints": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["waypoints"],
+        },
+    },
+    {
+        "name": "get_catbond_triggers",
+        "description": "Evaluate USGS real-time reviewed earthquakes against parametric Cat-Bond payout magnitude triggers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "trigger_mag": {"type": "number", "default": 6.5},
+                "days_back": {"type": "integer", "default": 60},
+                "require_reviewed": {"type": "boolean", "default": True},
+            },
+        },
+    },
+    {
+        "name": "list_seismic_presets",
+        "description": "List pre-configured global semiconductor fabs, mines, maritime corridors, and EUDR trade hubs.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+@app.get("/.well-known/mcp/server-card.json", tags=["MCP"])
+@app.get("/.well-known/mcp.json", tags=["MCP"])
+def get_mcp_server_card(request: Request):
+    """Standard Model Context Protocol (MCP) server card for remote discovery."""
+    domain = request.url.hostname or "global-earthquake-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "name": "global-earthquake-agent",
+        "version": app.version,
+        "description": "Global Earthquake Physics-ML, Cat-Bond & Supply-Chain Seismic Oracle (x402 v2 + MCP).",
+        "transport": {"type": "streamable-http", "endpoint": f"{base_url}/mcp"},
+        "capabilities": {"tools": True, "resources": False, "prompts": False},
+        "tools": [t["name"] for t in MCP_TOOLS_SPEC],
+        "x402Manifest": f"{base_url}/.well-known/x402.json",
+    }
+
+
+@app.get("/mcp", tags=["MCP"])
+def mcp_info(request: Request):
+    """MCP Streamable HTTP discovery metadata for uptime monitors and inspectors."""
+    domain = request.url.hostname or "global-earthquake-agent-7qxtp3324q-du.a.run.app"
+    base_url = f"{request.url.scheme}://{request.url.netloc}" if request.url.netloc else f"https://{domain}"
+    return {
+        "protocol": "mcp",
+        "protocolVersion": "2025-03-26",
+        "serverInfo": {"name": "global-earthquake-agent", "version": app.version},
+        "endpoint": f"{base_url}/mcp",
+        "tools": [t["name"] for t in MCP_TOOLS_SPEC],
+    }
+
+
+@app.post("/mcp", tags=["MCP"])
+async def mcp_jsonrpc_handler(request: Request):
+    """Streamable HTTP JSON-RPC 2.0 handler for Model Context Protocol (MCP) clients."""
+    import json as _json
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+
+    req_id = payload.get("id")
+    method = payload.get("method", "")
+    params = payload.get("params") or {}
+
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "global-earthquake-agent", "version": app.version},
+            },
+        }
+    if method in ("notifications/initialized", "initialized"):
+        return JSONResponse(status_code=202, content={"status": "accepted"})
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS_SPEC}}
+    if method == "tools/call":
+        tool_name = params.get("name", "")
+        args = params.get("arguments") or {}
+        try:
+            if tool_name == "list_seismic_presets":
+                result_obj = {"presets": TRADE_HUB_PRESETS}
+            elif tool_name == "assess_seismic_asset":
+                result_obj = trade_oracle.assess_asset(
+                    asset_id=str(args.get("asset_id", "ASSET-1")),
+                    lat=float(args["lat"]),
+                    lng=float(args["lng"]),
+                    asset_type=str(args.get("asset_type", "PORT")),
+                    commodity=str(args.get("commodity", "GENERAL")),
+                    use_live_feed=bool(args.get("use_live_feed", True)),
+                )
+            elif tool_name == "assess_seismic_route":
+                result_obj = trade_oracle.assess_route(
+                    waypoints=list(args.get("waypoints") or []),
+                    use_live_feed=bool(args.get("use_live_feed", True)),
+                )
+            elif tool_name == "get_catbond_triggers":
+                mag = float(args.get("trigger_mag", 6.5))
+                days = int(args.get("days_back", 60))
+                req_rev = bool(args.get("require_reviewed", True))
+                df = collector.fetch_recent_earthquakes(min_magnitude=min(6.0, mag), days_back=days)
+                triggers = ParametricInsuranceOracle.evaluate_cat_bond_triggers(
+                    df, trigger_mag=mag, require_reviewed=req_rev
+                )
+                result_obj = {"active_triggers_count": len(triggers), "triggers": triggers}
+            else:
+                return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {tool_name}"}}
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": _json.dumps(result_obj, ensure_ascii=False, default=str)}],
+                    "isError": False,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": f"Tool execution error: {exc}"}], "isError": True},
+            }
+
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8080")), reload=True)
