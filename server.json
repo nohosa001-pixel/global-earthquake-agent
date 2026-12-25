@@ -3,7 +3,7 @@
   "name": "io.github.nohosa001-pixel/global-earthquake-agent",
   "title": "Global Earthquake Physics-ML Seismic Oracle",
   "description": "USGS seismic disruption, Aki-Utsu physics, Cat-Bond triggers & route risk x402 USDC oracle.",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "repository": {
     "url": "https://github.com/nohosa001-pixel/global-earthquake-agent",
     "source": "github"
@@ -12,6 +12,10 @@
     {
       "type": "streamable-http",
       "url": "https://global-earthquake-agent-212942243360.asia-northeast3.run.app/mcp"
+    },
+    {
+      "type": "streamable-http",
+      "url": "https://global-earthquake-agent-7qxtp3324q-du.a.run.app/mcp"
     }
   ]
 }
