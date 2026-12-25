@@ -677,6 +677,16 @@ MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
 ]
 
 
+@app.get("/mcp/.well-known/glama.json", tags=["MCP"], include_in_schema=False)
+@app.get("/.well-known/glama.json", tags=["MCP"], include_in_schema=False)
+def get_glama_connector_claim():
+    """Glama MCP Connector domain/endpoint ownership verification manifest."""
+    return {
+        "$schema": "https://glama.ai/mcp/schemas/connector.json",
+        "claim": "glama_claim_Nf5uWf8vqxv9fqBmDDLb-oghyPNSJGgU",
+    }
+
+
 @app.get("/.well-known/mcp/server-card.json", tags=["MCP"])
 @app.get("/.well-known/mcp.json", tags=["MCP"])
 def get_mcp_server_card(request: Request):
