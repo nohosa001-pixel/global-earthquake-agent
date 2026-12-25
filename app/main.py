@@ -633,48 +633,214 @@ def get_llms_txt():
 MCP_TOOLS_SPEC: List[Dict[str, Any]] = [
     {
         "name": "assess_seismic_asset",
-        "description": "Evaluate real-time USGS seismic disruption, Aki-Utsu b-value physics, and EUDR compliance for a trade asset (semiconductor fab, mine, port, or farm).",
+        "title": "Assess Single Trade Asset Seismic Hazard Risk",
+        "description": (
+            "Read-only evaluation of real-time USGS seismic activity, Aki-Utsu b-value & Benioff strain physics, "
+            "and advisory EUDR compliance for a single semiconductor fab, mine, port, or farm. Queries live USGS "
+            "feeds (with TTL cache) and causes no side effects. Returns `trade_action` (CLEAR | CAUTION | REROUTE | "
+            "HOLD_COMPLIANCE), `hazard_score` (0-1), nearby earthquake telemetry, and SHA-256 `proof_digest`. "
+            "Use this for a single facility; call `list_seismic_presets` first to discover preset coordinates, "
+            "use `assess_seismic_route` for multi-stop routes, or `get_catbond_triggers` for Cat-Bond payouts."
+        ),
+        "annotations": {
+            "title": "Assess Single Trade Asset Seismic Hazard Risk",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "asset_id": {"type": "string"},
-                "lat": {"type": "number"},
-                "lng": {"type": "number"},
-                "asset_type": {"type": "string", "default": "PORT"},
-                "commodity": {"type": "string", "default": "GENERAL"},
+                "asset_id": {
+                    "type": "string",
+                    "description": "Unique facility identifier (e.g., 'FAB-TW-TSMC' or 'MINE-CL-ATACAMA'). Discover presets via `list_seismic_presets`.",
+                },
+                "lat": {
+                    "type": "number",
+                    "minimum": -90.0,
+                    "maximum": 90.0,
+                    "description": "WGS84 decimal latitude in degrees (-90.0 to 90.0, e.g., 24.78 for Hsinchu).",
+                },
+                "lng": {
+                    "type": "number",
+                    "minimum": -180.0,
+                    "maximum": 180.0,
+                    "description": "WGS84 decimal longitude in degrees (-180.0 to 180.0, e.g., 120.99 for Hsinchu).",
+                },
+                "asset_type": {
+                    "type": "string",
+                    "default": "PORT",
+                    "enum": ["MINE", "PORT", "FARM", "SMELTER", "WAREHOUSE"],
+                    "description": "Facility category used to calibrate seismic vulnerability thresholds (default: 'PORT').",
+                },
+                "commodity": {
+                    "type": "string",
+                    "default": "GENERAL",
+                    "description": "Primary commodity at the facility (e.g., 'SEMICONDUCTOR', 'LITHIUM', 'COPPER', 'SOYBEAN'; default: 'GENERAL').",
+                },
             },
             "required": ["asset_id", "lat", "lng"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "asset_id": {"type": "string", "description": "Evaluated asset identifier."},
+                "trade_action": {"type": "string", "enum": ["CLEAR", "CAUTION", "REROUTE", "HOLD_COMPLIANCE"], "description": "Recommended trade clearance action."},
+                "hazard_score": {"type": "number", "description": "Normalized seismic hazard score (0.0 to 1.0)."},
+                "proof_digest": {"type": "string", "description": "SHA-256 cryptographic digest of the seismic assessment."},
+            },
         },
     },
     {
         "name": "assess_seismic_route",
-        "description": "Evaluate an end-to-end multi-waypoint supply chain route for seismic disruption.",
+        "title": "Assess Multi-Waypoint Supply Chain Seismic Route",
+        "description": (
+            "Read-only evaluation of an ordered multi-waypoint supply chain route (e.g., Mine -> Port -> Semiconductor Fab) "
+            "for live USGS seismic disruption and faultline transit risk. Performs no mutations or external alerts. "
+            "Returns aggregate `route_action` (worst-case CLEAR | CAUTION | REROUTE | HOLD_COMPLIANCE), waypoint count, "
+            "and ordered per-waypoint seismic evaluations. Use this for 2+ stops; use `assess_seismic_asset` for a single site."
+        ),
+        "annotations": {
+            "title": "Assess Multi-Waypoint Supply Chain Seismic Route",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "waypoints": {"type": "array", "items": {"type": "object"}},
+                "waypoints": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Ordered list of supply chain stops from origin to destination. Order is preserved in the output.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "asset_id": {"type": "string", "description": "Unique identifier for this waypoint (e.g., 'FAB-TW-TSMC')."},
+                            "lat": {"type": "number", "minimum": -90.0, "maximum": 90.0, "description": "WGS84 decimal latitude (-90.0 to 90.0)."},
+                            "lng": {"type": "number", "minimum": -180.0, "maximum": 180.0, "description": "WGS84 decimal longitude (-180.0 to 180.0)."},
+                            "asset_type": {"type": "string", "default": "PORT", "enum": ["MINE", "PORT", "FARM", "SMELTER", "WAREHOUSE"], "description": "Facility type for seismic calibration (default: 'PORT')."},
+                            "commodity": {"type": "string", "default": "GENERAL", "description": "Commodity handled at this stop (default: 'GENERAL')."},
+                        },
+                        "required": ["asset_id", "lat", "lng"],
+                    },
+                },
             },
             "required": ["waypoints"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "route_action": {"type": "string", "enum": ["CLEAR", "CAUTION", "REROUTE", "HOLD_COMPLIANCE"], "description": "Aggregate worst-case action across all route stops."},
+                "waypoint_count": {"type": "integer", "description": "Number of evaluated waypoints."},
+                "waypoints": {"type": "array", "items": {"type": "object"}, "description": "Ordered per-waypoint seismic evaluations."},
+            },
         },
     },
     {
         "name": "get_catbond_triggers",
-        "description": "Evaluate USGS real-time reviewed earthquakes against parametric Cat-Bond payout magnitude triggers.",
+        "title": "Check Parametric Earthquake Cat-Bond Triggers",
+        "description": (
+            "Read-only query evaluating live USGS earthquakes against parametric Cat-Bond magnitude triggers (Mw scale). "
+            "Does NOT execute on-chain payouts or mutate state. Returns `active_triggers_count` and a list of qualifying "
+            "`triggers` (event ID, magnitude, location, depth, review status, and parametric payout tier). "
+            "Use this for parametric insurance/Cat-Bond monitoring; use `assess_seismic_asset` or `assess_seismic_route` "
+            "for facility or supply-chain disruption analysis."
+        ),
+        "annotations": {
+            "title": "Check Parametric Earthquake Cat-Bond Triggers",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
-                "trigger_mag": {"type": "number", "default": 6.5},
-                "days_back": {"type": "integer", "default": 60},
-                "require_reviewed": {"type": "boolean", "default": True},
+                "trigger_mag": {
+                    "type": "number",
+                    "minimum": 4.0,
+                    "maximum": 9.5,
+                    "default": 6.5,
+                    "description": "Minimum earthquake moment magnitude (Mw scale, 4.0 to 9.5, default: 6.5) required to qualify as a Cat-Bond trigger.",
+                },
+                "days_back": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 365,
+                    "default": 60,
+                    "description": "Lookback window in days for querying USGS seismic events (1 to 365, default: 60).",
+                },
+                "require_reviewed": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true (default), excludes preliminary automated USGS events and only evaluates human-reviewed magnitudes.",
+                },
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "active_triggers_count": {"type": "integer", "description": "Count of USGS events meeting the parametric trigger threshold."},
+                "triggers": {"type": "array", "items": {"type": "object"}, "description": "Qualifying seismic events with magnitude, location, review status, and payout tier."},
             },
         },
     },
     {
         "name": "list_seismic_presets",
-        "description": "List pre-configured global semiconductor fabs, mines, maritime corridors, and EUDR trade hubs.",
+        "title": "List Global Seismic Trade Hub Presets",
+        "description": (
+            "Read-only static catalog returning pre-configured seismically sensitive global hubs (semiconductor fabs, "
+            "Andean mines, maritime corridors, and export ports; ~8 entries) with `asset_id`, `name`, `asset_type`, "
+            "`commodity`, `lat`, and `lng`. Makes no external API calls and has no side effects. "
+            "Call this discovery tool first before `assess_seismic_asset` or `assess_seismic_route` when site coordinates are unknown."
+        ),
+        "annotations": {
+            "title": "List Global Seismic Trade Hub Presets",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "presets": {
+                    "type": "array",
+                    "description": "List of preset seismically monitored hubs with coordinates.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "asset_id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "asset_type": {"type": "string"},
+                            "commodity": {"type": "string"},
+                            "lat": {"type": "number"},
+                            "lng": {"type": "number"},
+                        },
+                    },
+                }
+            },
+        },
     },
 ]
+
+
+@app.get("/privacy", response_class=PlainTextResponse, tags=["Standards"], include_in_schema=False)
+def get_privacy_policy():
+    """Public privacy policy for MCP connector directories (Glama / Claude)."""
+    return (
+        "Privacy Policy - Global Earthquake Physics-ML Seismic Oracle (A.GRID Protocol)\n\n"
+        "1. Data Collected: Only request parameters (geospatial coordinates, asset types, and seismic trigger thresholds) "
+        "needed to compute real-time seismic hazard and Cat-Bond evaluations.\n"
+        "2. No Personal Data: This MCP server does not collect, sell, or store personal user identities or credentials.\n"
+        "3. Telemetry & Audit: Operational request logs and SHA-256 oracle proof digests are retained strictly for "
+        "uptime monitoring and verifiable attestation.\n"
+        "4. Contact: nohosa001@gmail.com\n"
+    )
 
 
 @app.get("/mcp/.well-known/glama.json", tags=["MCP"], include_in_schema=False)
