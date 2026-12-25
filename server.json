@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.nohosa001-pixel/global-earthquake-agent",
+  "title": "Global Earthquake Physics-ML Seismic Oracle",
+  "description": "Real-time USGS seismic disruption, Aki-Utsu b-value physics, Cat-Bond triggers, and supply-chain seismic oracle with x402 USDC.",
+  "version": "1.5.0",
+  "repository": {
+    "url": "https://github.com/nohosa001-pixel/global-earthquake-agent",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://global-earthquake-agent-212942243360.asia-northeast3.run.app/mcp"
+    }
+  ]
+}
