@@ -534,6 +534,16 @@ def get_x402_manifest(request: Request):
     }
 
 
+@app.get("/api/v1/federation/cleanweb-intel", tags=["Standards"])
+def get_earthquake_cleanweb_intel(refresh: bool = False):
+    """Returns CleanWeb's quarantined multi-domain intelligence feed (policy, science) synced for Earthquake Oracle."""
+    from app.cleanweb_intel_consumer import CleanWebSisterIntelClient
+    global _EARTHQUAKE_CW_CLIENT
+    if "_EARTHQUAKE_CW_CLIENT" not in globals():
+        _EARTHQUAKE_CW_CLIENT = CleanWebSisterIntelClient("earthquake")
+    return _EARTHQUAKE_CW_CLIENT.sync_now() if refresh else _EARTHQUAKE_CW_CLIENT.get_cached()
+
+
 @app.get("/.well-known/x402-payto.json", tags=["Standards"])
 @app.get("/.well-known/x402-payto", tags=["Standards"], include_in_schema=False)
 def get_x402_payto_proof(request: Request):
